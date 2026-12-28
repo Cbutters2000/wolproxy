@@ -1,0 +1,64 @@
+wolproxy changelog
+==================
+
+This release adds a keepalive so a long generation no longer dies when the
+Windows host falls asleep on its input-idle timer mid-stream, while
+preserving sleep-when-idle behavior.
+
+main.py
+-------
+
+Core keepalive (new)
+  * Track in-flight requests with a counter, incremented on entry and
+    decremented in a finally block (including when a StreamingResponse
+    finishes or the client disconnects), so a leaked slot can never keep
+    the host awake forever.
+  * Track last_activity (request start and last byte forwarded) and
+    last_wol timestamps.
+  * Background keepalive loop (every KEEPALIVE_CHECK_INTERVAL, default
+    30s): if a stream is in flight or activity is recent, and more than
+    KEEPALIVE_INTERVAL (default 180s) has passed since the last magic
+    packet, send a fire-and-forget WoL. It never blocks request handling.
+  * Keepalive stops automatically when nothing is in flight and activity
+    is stale (KEEPALIVE_IDLE_GRACE, default 120s) -- idle sessions sleep
+    normally, as before.
+  * New GET /health endpoint reporting status, target, in-flight count,
+    and time since last activity / last WoL.
+
+Preserved behavior
+  * Per-request WoL + wait-for-backend on every new request (the
+    resume-after-idle path) is unchanged.
+  * Request forwarding, streaming (SSE) handling, and hop-by-hop header
+    stripping are unchanged.
+
+Hardening
+  * Fail fast at startup if LM_STUDIO_IP or LM_STUDIO_MAC is missing,
+    instead of building an http://None:port URL and returning confusing
+    502s.
+  * Single-flight wake: concurrent requests while the backend is down
+    share one wake-wait instead of all polling /v1/models independently.
+  * Streaming uses an idle/read timeout (STREAM_IDLE_TIMEOUT, default
+    300s) instead of a fixed total timeout, so a generation that runs
+    longer than 10 minutes but keeps producing bytes is not cut off.
+  * Structured logging for wake events and keepalive pokes.
+
+Dockerfile
+----------
+  * Fix stale port comment (app listens on 31234, not 80).
+  * Add a HEALTHCHECK against /health.
+  * Run as a non-root user (uid 10001).
+  * EXPOSE 31234.
+
+Configuration (all optional, defaults preserve prior behavior)
+--------------------------------------------------------------
+  LM_STUDIO_IP, LM_STUDIO_MAC   required (now validated at startup)
+  LM_STUDIO_PORT                default 1234
+  WAKE_TIMEOUT                  default 180 (seconds to wait for backend)
+  REQUEST_TIMEOUT               default 600 (retained for reference)
+  STREAM_IDLE_TIMEOUT           default 300 (seconds without bytes)
+  KEEPALIVE_INTERVAL            default 180 (seconds between WoL pokes
+                                while active)
+  KEEPALIVE_CHECK_INTERVAL      default 30 (seconds between loop checks)
+  KEEPALIVE_IDLE_GRACE          default 120 (seconds of activity staleness
+                                before keepalive stops)
+  LOG_LEVEL                     default INFO
