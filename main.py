@@ -142,7 +142,13 @@ async def ensure_backend() -> bool:
         deadline = time.monotonic() + WAKE_TIMEOUT
         while time.monotonic() < deadline:
             try:
-                r = await client.get(f"{TARGET_URL}/v1/models")
+                # Poll with the first allowlisted key (the backend is
+                # assumed to accept allowlisted keys, like the proxy).
+                poll_headers = (
+                    {"Authorization": f"Bearer {PROXY_API_KEYS[0]}"}
+                    if PROXY_API_KEYS else {}
+                )
+                r = await client.get(f"{TARGET_URL}/v1/models", headers=poll_headers)
                 if r.status_code < 500:
                     last_backend_ok = time.monotonic()
                     logger.info("Backend up at %s", TARGET_URL)
@@ -247,7 +253,12 @@ async def proxy(request: Request, path: str):
             url = f"{url}?{request.url.query}"
 
         body = await request.body()
+        # Forward the same (already verified) token upstream: the backend
+        # is assumed to accept the allowlisted keys just like the proxy.
         headers = clean_headers(request.headers)
+        token = _client_token(request)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
 
         try:
             req = client.build_request(
