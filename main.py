@@ -10,6 +10,7 @@
 # and the host sleeps normally.
 
 import asyncio
+import hmac
 import logging
 import os
 import sys
@@ -36,6 +37,18 @@ if not TARGET_MAC or not TARGET_IP:
         "Missing required env: LM_STUDIO_MAC=%r LM_STUDIO_IP=%r "
         "(LM_STUDIO_PORT defaults to %s)",
         TARGET_MAC, TARGET_IP, TARGET_PORT,
+    )
+    sys.exit(1)
+
+# Auth: comma/whitespace-separated allowlist (PROXY_API_KEYS, or the
+# singular PROXY_API_KEY). Fail closed -- an unauthenticated proxy on the
+# internet is a free wake/forward oracle, so refuse to start without one.
+_raw_keys = os.getenv("PROXY_API_KEYS", "") or os.getenv("PROXY_API_KEY", "")
+PROXY_API_KEYS = [k.strip() for k in _raw_keys.replace(",", " ").split() if k.strip()]
+if not PROXY_API_KEYS:
+    logger.error(
+        "Missing required env: PROXY_API_KEYS (comma-separated allowlist of "
+        "Bearer tokens). Refusing to start unauthenticated."
     )
     sys.exit(1)
 
@@ -77,7 +90,25 @@ def clean_headers(headers) -> dict:
     return {
         k: v for k, v in headers.items()
         if k.lower() not in HOP_BY_HOP and k.lower() != "host"
+        # Never forward the proxy's own credential to the LAN backend.
+        and k.lower() not in ("authorization", "x-api-key")
     }
+
+
+def _client_token(request: Request) -> str | None:
+    auth = request.headers.get("authorization", "")
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip()
+    key = request.headers.get("x-api-key", "").strip()
+    return key or None
+
+
+def is_authorized(request: Request) -> bool:
+    """Constant-time check against the allowlist. Never logs the token."""
+    token = _client_token(request)
+    if not token:
+        return False
+    return any(hmac.compare_digest(token, allowed) for allowed in PROXY_API_KEYS)
 
 
 async def _set_activity() -> None:
@@ -144,9 +175,9 @@ async def lifespan(app: FastAPI):
     task = asyncio.create_task(keepalive_loop())
     logger.info(
         "wolproxy starting: target=%s wake_timeout=%.0fs keepalive=%.0fs "
-        "(check %.0fs, grace %.0fs)",
+        "(check %.0fs, grace %.0fs) auth_keys=%d",
         TARGET_URL, WAKE_TIMEOUT, KEEPALIVE_INTERVAL,
-        KEEPALIVE_CHECK_INTERVAL, KEEPALIVE_IDLE_GRACE,
+        KEEPALIVE_CHECK_INTERVAL, KEEPALIVE_IDLE_GRACE, len(PROXY_API_KEYS),
     )
     yield
     task.cancel()
@@ -173,6 +204,24 @@ async def health():
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])
 async def proxy(request: Request, path: str):
+    # Auth FIRST: before in_flight, activity, and any WoL. A bad/missing
+    # token must never wake the backend or touch the backend. Direct
+    # connection (plain DNS, no reverse proxy), so request.client.host is
+    # the real source IP -- never trust X-Forwarded-For here.
+    if not is_authorized(request):
+        client_ip = request.client.host if request.client else "unknown"
+        had_token = bool(_client_token(request))
+        logger.warning(
+            "AUTH DENIED ip=%s method=%s path=%s%s had_token=%s",
+            client_ip, request.method, path,
+            f"?{request.url.query}" if request.url.query else "",
+            had_token,
+        )
+        return Response(
+            content="Unauthorized", status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     global in_flight
     async with _state_lock:
         in_flight += 1
